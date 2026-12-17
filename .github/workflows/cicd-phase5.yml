@@ -1,0 +1,108 @@
+name: Phase 5 CI/CD Student App (ASG Phase 3)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  ASG_NAME: univ-poc-phase3-asg
+  ECR_REPOSITORY: student/app
+  IMAGE_TAG: phase5-${{ github.sha }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Build and check application
+        run: |
+          npm ci
+          npm test --if-present
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker build -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" -t "$ECR_REGISTRY/$ECR_REPOSITORY:latest" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+
+  deploy-and-loadtest:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Prepare SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key.pem
+          chmod 600 ~/.ssh/deploy_key.pem
+
+      - name: Deploy container and run load test on ASG instances
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ECR_URI="$ACCOUNT_ID.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ECR_REPOSITORY }}:latest"
+
+          INSTANCE_IDS=$(aws autoscaling describe-auto-scaling-groups \
+            --auto-scaling-group-names "${{ env.ASG_NAME }}" \
+            --region "${{ env.AWS_REGION }}" \
+            --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" \
+            --output text)
+
+          echo "Instances ASG actives : $INSTANCE_IDS"
+          test -n "$INSTANCE_IDS"
+
+          TARGET_IPS=$(aws ec2 describe-instances \
+            --instance-ids $INSTANCE_IDS \
+            --region "${{ env.AWS_REGION }}" \
+            --query "Reservations[].Instances[].PublicIpAddress" \
+            --output text)
+
+          echo "IPs cibles : $TARGET_IPS"
+
+          for IP in $TARGET_IPS; do
+            echo "=== Déploiement et test sur $IP ==="
+            ssh -i ~/.ssh/deploy_key.pem -o StrictHostKeyChecking=no "${{ secrets.EC2_USER }}@$IP" << EOF
+              set -e
+              if ! command -v docker >/dev/null 2>&1; then
+                sudo apt-get update -y && sudo apt-get install -y docker.io
+                sudo systemctl enable --now docker
+              fi
+              aws ecr get-login-password --region ${{ env.AWS_REGION }} | sudo docker login --username AWS --password-stdin "$ACCOUNT_ID.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com"
+              sudo docker pull "$ECR_URI"
+              sudo docker rm -f student-app-phase5 2>/dev/null || true
+              sudo docker run -d --restart unless-stopped -p 3000:3000 --name student-app-phase5 "$ECR_URI"
+              sleep 2
+              curl -sf http://127.0.0.1:3000/students > /dev/null || curl -sf http://127.0.0.1:3000 > /dev/null
+              npx --yes loadtest -n 500 -c 50 "http://127.0.0.1:3000/students" || npx --yes loadtest -n 500 -c 50 "http://127.0.0.1:3000"
+            EOF
+          done
