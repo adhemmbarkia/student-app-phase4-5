@@ -92,18 +92,13 @@ jobs:
           for IP in $TARGET_IPS; do
             echo "=== Déploiement et test sur $IP ==="
             ssh -i ~/.ssh/deploy_key.pem -o StrictHostKeyChecking=no "${{ secrets.EC2_USER }}@$IP" \
-              "ECR_URI='$ECR_URI' AWS_REGION='${{ env.AWS_REGION }}' ACCOUNT_ID='$ACCOUNT_ID' bash -s" << 'REMOTE_EOF'
-            set -e
-            if ! command -v docker >/dev/null 2>&1; then
-              sudo apt-get update -y && sudo apt-get install -y docker.io
-              sudo systemctl enable --now docker
-            fi
-            aws ecr get-login-password --region "$AWS_REGION" | sudo docker login --username AWS --password-stdin "$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
-            sudo docker pull "$ECR_URI"
-            sudo docker rm -f student-app-phase5 2>/dev/null || true
-            sudo docker run -d --restart unless-stopped -p 3000:3000 --name student-app-phase5 "$ECR_URI"
-            sleep 2
-            curl -sf http://127.0.0.1:3000/students > /dev/null || curl -sf http://127.0.0.1:3000 > /dev/null
-            npx --yes loadtest -n 500 -c 50 "http://127.0.0.1:3000/students" || npx --yes loadtest -n 500 -c 50 "http://127.0.0.1:3000"
-REMOTE_EOF
+              "set -e; \
+               if ! command -v docker >/dev/null 2>&1; then sudo apt-get update -y && sudo apt-get install -y docker.io && sudo systemctl enable --now docker; fi; \
+               aws ecr get-login-password --region '${{ env.AWS_REGION }}' | sudo docker login --username AWS --password-stdin '$ACCOUNT_ID.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com'; \
+               sudo docker pull '$ECR_URI'; \
+               sudo docker rm -f student-app-phase5 2>/dev/null || true; \
+               sudo docker run -d --restart unless-stopped -p 3000:3000 --name student-app-phase5 '$ECR_URI'; \
+               sleep 2; \
+               curl -sf http://127.0.0.1:3000/students > /dev/null || curl -sf http://127.0.0.1:3000 > /dev/null; \
+               npx --yes loadtest -n 500 -c 50 'http://127.0.0.1:3000/students' || npx --yes loadtest -n 500 -c 50 'http://127.0.0.1:3000'"
           done
